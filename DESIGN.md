@@ -58,7 +58,7 @@ brand must not fight the editor (editor-extension row of the shared-standards
 | ------- | --------------- | ------------ |
 | Colours, fonts, severity rendering | the user's VS Code theme | never hard-code a colour; map severity to `DiagnosticSeverity` |
 | Severity mapping | `LEVEL_TO_SEVERITY` in [extension.ts](src/extension.ts) | `error` → Error, `warning` → Warning, `note` → Information, `none` → Hint; unknown → Warning |
-| Status bar icons | built-in codicons `$(loading~spin)`, `$(check)`, `$(warning)` | product icons only; text always next to them |
+| Status bar icons | built-in codicons `$(loading~spin)`, `$(check)`, `$(warning)`, `$(error)`, `$(circle-slash)`, `$(question)` | product icons only; text always next to them |
 | Command and setting names | `contributes` in [package.json](package.json) | titles prefixed `Django Query Optimizer:` |
 
 - **Shared contract:** not applicable (no web content); `@chrysa/ui` not used.
@@ -73,10 +73,12 @@ brand must not fight the editor (editor-extension row of the shared-standards
   | State | Where it appears | Behaviour |
   | ----- | ---------------- | --------- |
   | Loading | status bar | `$(loading~spin) DQO` while files are parsed **[implemented]** |
-  | Empty | status bar | `$(check) DQO` when no finding is published **[implemented]** |
-  | Error | output channel | read errors logged; invalid JSON or missing `runs` returns no finding without a message **[known gap]** |
+  | Clean | status bar | `$(check) DQO` only when reports were read and hold no finding **[implemented]** |
+  | No report | status bar | `$(question) DQO: no report` **[implemented]** |
+  | Unreadable | status bar, output channel | `$(error) DQO: 1 unreadable report`; findings of the other reports stay **[implemented]** |
+  | Cleared | status bar | `$(circle-slash) DQO: cleared` after *Clear all diagnostics* **[implemented]** |
   | Offline / unreachable | — | not applicable (local files) |
-  | Stale data | — | the age of the SARIF file is not shown **[known gap]** |
+  | Stale data | status bar tooltip | date of the report, or of the oldest one **[implemented]** |
   | Reconnect | — | not applicable |
 
 - **Real-time:** diagnostics are replaced as a set on every watcher event; the host keeps the
@@ -86,8 +88,8 @@ brand must not fight the editor (editor-extension row of the shared-standards
 ## 7. Responsive and support conventions
 
 Follow VS Code conventions: diagnostics instead of custom decorations, Command Palette titles
-with a category prefix, settings under `djangoQueryOptimizer.*`, one output channel. Only the
-first workspace folder is watched (multi-root not supported). No browser layout or webview should
+with a category prefix, settings under `djangoQueryOptimizer.*`, one output channel. Every
+workspace folder is watched. No browser layout or webview should
 be added for what the Problems panel already shows.
 
 ## 8. Accessibility
@@ -98,8 +100,8 @@ be added for what the Problems panel already shows.
   contributed.
 - **Perception:** severity comes from the theme's diagnostic colours and icons; the status bar
   shows a number next to the icon.
-- **Assistive technology:** the status bar item sets no `accessibilityInformation`, so a screen
-  reader reads `DQO: 3` **[known gap]**. No screen-reader pass was run.
+- **Assistive technology:** the status bar item gives its full name and state, for example
+  "Django Query Optimizer, 3 findings". No screen-reader pass was run.
 
 ## 9. Assets
 
@@ -123,20 +125,12 @@ Extension code licence: MIT ([LICENSE](LICENSE)).
   | Date | Change | Checks run (tool, sizes, modes) | Result | Not run, and why |
   | ---- | ------ | ------------------------------- | ------ | ---------------- |
   | 2026-11-08 | contract written from the code | source review | gaps listed in §11 | no editor run: documentation-only change |
+  | 2026-12-28 | distinct status bar states, every workspace folder watched | 27 tests in a VS Code host; status bar compared before and after with an unreadable, a clean and a normal report | an unreadable report is shown as an error, no longer as a check mark | screen reader; several folders open at once |
 
 ## 11. Open choices, known gaps and maintenance
 
 - **Known gaps:**
-  - Invalid JSON or a SARIF file without `runs` yields no finding and no log line, so the status
-    bar can show `$(check)` for a broken report.
-  - *Clear all diagnostics* sets the status bar to `$(check)`, which reads as "no findings".
-  - `djangoQueryOptimizer.enabled` is read only at activation; turning it off later still
-    restarts the watcher on a configuration change.
-  - No stale-data cue, no `accessibilityInformation`, no code action for the suggested fix, only
-    the first workspace folder.
+  - No code action for the suggested fix.
   - The icon's provenance and licence are not recorded.
-- **Open choices:** **[proposed]** log parse failures and show `$(error)` in the status bar;
-  **[proposed]** a distinct "cleared" status text; **[proposed]** spell out the name in the
-  tooltip and accessible label.
 - **Maintenance:** the extension maintainer updates this file with any change to contributed
   commands, settings, status bar text or diagnostic mapping.
