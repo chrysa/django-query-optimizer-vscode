@@ -1,7 +1,7 @@
 import * as assert from "assert";
 import * as path from "path";
 import * as vscode from "vscode";
-import { parseSarif } from "../../src/extension";
+import { parseSarif, SarifError } from "../../src/extension";
 
 const WORKSPACE_ROOT = "/workspace/myproject";
 const SARIF_FILE = path.join(WORKSPACE_ROOT, "query-results.sarif");
@@ -28,15 +28,16 @@ suite("parseSarif", () => {
     assert.strictEqual(findings.length, 0);
   });
 
-  test("returns empty array for invalid JSON", () => {
-    const findings = parseSarif("not json", SARIF_FILE, WORKSPACE_ROOT);
-    assert.strictEqual(findings.length, 0);
-  });
-
-  test("returns empty array when runs is missing", () => {
-    const findings = parseSarif(JSON.stringify({ version: "2.1.0" }), SARIF_FILE, WORKSPACE_ROOT);
-    assert.strictEqual(findings.length, 0);
-  });
+  for (const [name, text] of [
+    ["invalid JSON", "not json"],
+    ["an empty file", ""],
+    ["a missing runs list", JSON.stringify({ version: "2.1.0" })],
+    ["a null document", "null"],
+  ] as const) {
+    test(`refuses ${name} instead of reporting no finding`, () => {
+      assert.throws(() => parseSarif(text, SARIF_FILE, WORKSPACE_ROOT), SarifError);
+    });
+  }
 
   test("maps error level to DiagnosticSeverity.Error", () => {
     const sarif = makeSarif([

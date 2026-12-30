@@ -79,4 +79,23 @@ suite("extension integration", () => {
       vscode.ConfigurationTarget.Workspace,
     );
   });
+
+  test("an unreadable report does not remove the findings of the others", async () => {
+    const bad = vscode.Uri.joinPath(modelsUri(), "../unreadable.sarif");
+    await vscode.workspace.fs.writeFile(bad, Buffer.from("{ truncated"));
+    try {
+      await vscode.commands.executeCommand("djangoQueryOptimizer.reload");
+      assert.strictEqual(diagnosticsForModels().length, 2);
+    } finally {
+      await vscode.workspace.fs.delete(bad);
+    }
+  });
+
+  test("turning the extension off removes the findings, turning it on restores them", async () => {
+    const config = vscode.workspace.getConfiguration("djangoQueryOptimizer");
+    await config.update("enabled", false, vscode.ConfigurationTarget.Workspace);
+    await waitFor(() => diagnosticsForModels().length === 0);
+    await config.update("enabled", undefined, vscode.ConfigurationTarget.Workspace);
+    await waitFor(() => diagnosticsForModels().length === 2);
+  });
 });

@@ -10,7 +10,7 @@
  *   SarifParser    — pure SARIF → Diagnostic conversion (no VS Code deps)
  *   SarifWatcher   — FileSystemWatcher that triggers parse + publish on change
  *   DiagnosticsHub — owns the DiagnosticCollection, dispatches per-file sets
- *   StatusBarItem  — shows total finding count
+ *   StatusBarItem  — tells findings, clean, cleared, missing and unreadable reports apart
  */
 
 import * as path from "path";
@@ -127,27 +127,31 @@ function resolveUri(
   return vscode.Uri.file(path.resolve(sarifFileDir, uri)).toString();
 }
 
+/** The file is not a SARIF report: never the same thing as a report without finding. */
+export class SarifError extends Error {}
+
 /**
  * Parse a SARIF 2.1.0 JSON string into a list of {@link ParsedFinding}s.
  *
  * @param json         Raw SARIF JSON text.
  * @param sarifFilePath Absolute path to the SARIF file (used for relative URI resolution).
  * @param workspaceRoot Absolute path to the workspace root (used for %SRCROOT% resolution).
+ * @throws {SarifError} when the text is not JSON or has no `runs` list.
  */
 export function parseSarif(
   json: string,
   sarifFilePath: string,
   workspaceRoot: string | undefined,
 ): ParsedFinding[] {
-  let doc: SarifDocument;
+  let doc: SarifDocument | null;
   try {
-    doc = JSON.parse(json) as SarifDocument;
-  } catch {
-    return [];
+    doc = JSON.parse(json) as SarifDocument | null;
+  } catch (err) {
+    throw new SarifError(`not valid JSON (${String(err)})`);
   }
 
-  if (!Array.isArray(doc.runs)) {
-    return [];
+  if (!Array.isArray(doc?.runs)) {
+    throw new SarifError("no `runs` list, this is not a SARIF report");
   }
 
   const sarifDir = path.dirname(sarifFilePath);
@@ -240,26 +244,83 @@ class DiagnosticsHub implements vscode.Disposable {
 
 // ── Status bar ────────────────────────────────────────────────────────────────
 
+/** What the extension knows about the reports of the workspace. */
+export type ReportState =
+  | { kind: "loading" }
+  | { kind: "cleared" }
+  | {
+      kind: "loaded";
+      findings: number;
+      /** Reports read without error. */
+      reports: number;
+      /** Workspace-relative names of the reports that could not be read. */
+      unreadable: string[];
+      /** Date of the oldest report read, as shown to the user. */
+      oldest?: string;
+    };
+
+export interface StatusView {
+  text: string;
+  tooltip: string;
+  /** Read by a screen reader in place of the abbreviation and the icon. */
+  label: string;
+  error: boolean;
+}
+
+const NAME = "Django Query Optimizer";
+const RELOAD_HINT = "Click to reload the SARIF files.";
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** The check mark only means "reports were read and hold no finding". */
+export function describeStatus(state: ReportState): StatusView {
+  const view = (text: string, summary: string, details: string[] = [], error = false): StatusView => ({
+    text,
+    tooltip: [`${NAME}: ${summary}`, ...details, RELOAD_HINT].join("\n"),
+    label: `${NAME}, ${summary}`,
+    error,
+  });
+  if (state.kind === "loading") {
+    return view("$(loading~spin) DQO", "reading the reports");
+  }
+  if (state.kind === "cleared") {
+    return view("$(circle-slash) DQO: cleared", "findings cleared, reports not read again");
+  }
+  const { findings, reports, unreadable, oldest } = state;
+  const age = oldest === undefined ? [] : [`${reports === 1 ? "Report" : "Oldest report"} from ${oldest}`];
+  const found = plural(findings, "finding");
+  if (unreadable.length > 0) {
+    const failed = plural(unreadable.length, "unreadable report");
+    const details = [...unreadable.map((name) => `Could not read ${name}`), "See the output channel for the reason.", ...age];
+    const summary = reports === 0 ? failed : `${failed}, ${found} in the others`;
+    return view(`$(error) DQO: ${failed}`, summary, details, true);
+  }
+  if (reports === 0) {
+    return view("$(question) DQO: no report", "no SARIF report in this workspace");
+  }
+  if (findings === 0) {
+    return view("$(check) DQO", "no finding", age);
+  }
+  return view(`$(warning) DQO: ${findings}`, found, age);
+}
+
 class QueryOptimizerStatusBar implements vscode.Disposable {
   private readonly _item: vscode.StatusBarItem;
 
   constructor() {
     this._item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    this._item.name = NAME;
     this._item.command = "djangoQueryOptimizer.reload";
-    this._item.tooltip = "Django Query Optimizer — click to reload SARIF files";
   }
 
-  update(count: number, loading = false): void {
-    if (loading) {
-      this._item.text = "$(loading~spin) DQO";
-      this._item.show();
-      return;
-    }
-    if (count === 0) {
-      this._item.text = "$(check) DQO";
-    } else {
-      this._item.text = `$(warning) DQO: ${count}`;
-    }
+  show(state: ReportState): void {
+    const { text, tooltip, label, error } = describeStatus(state);
+    this._item.text = text;
+    this._item.tooltip = tooltip;
+    this._item.accessibilityInformation = { label, role: "button" };
+    this._item.backgroundColor = error ? new vscode.ThemeColor("statusBarItem.errorBackground") : undefined;
     this._item.show();
   }
 
@@ -275,8 +336,9 @@ class QueryOptimizerStatusBar implements vscode.Disposable {
 // ── SarifWatcher ─────────────────────────────────────────────────────────────
 
 class SarifWatcher implements vscode.Disposable {
-  private _watcher: vscode.FileSystemWatcher | undefined;
-  private readonly _disposables: vscode.Disposable[] = [];
+  private _watchers: vscode.Disposable[] = [];
+  /** Increased by every load, clear or stop, so an older read that ends late is dropped. */
+  private _generation = 0;
 
   constructor(
     private readonly _hub: DiagnosticsHub,
@@ -284,59 +346,74 @@ class SarifWatcher implements vscode.Disposable {
     private readonly _outputChannel: vscode.OutputChannel,
   ) {}
 
-  start(pattern: string): void {
-    this._watcher?.dispose();
-    this._watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(
-        vscode.workspace.workspaceFolders?.[0] ?? "",
-        pattern,
-      ),
-    );
-    this._disposables.push(
-      this._watcher.onDidCreate((uri) => this._onSarifChange(uri)),
-      this._watcher.onDidChange((uri) => this._onSarifChange(uri)),
-      this._watcher.onDidDelete((uri) => this._onSarifDelete(uri)),
-    );
-    // Initial load of existing files
-    void this._loadAll(pattern);
-  }
-
-  private async _loadAll(pattern: string): Promise<void> {
-    const files = await vscode.workspace.findFiles(pattern);
-    const allFindings: ParsedFinding[] = [];
-    for (const uri of files) {
-      allFindings.push(...(await this._parseSarifFile(uri)));
+  /** Watches every workspace folder, then reads the existing reports. */
+  start(): void {
+    this._disposeWatchers();
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, this._currentPattern()));
+      this._watchers.push(
+        watcher,
+        watcher.onDidCreate((uri) => this._onSarifChange(uri, "changed")),
+        watcher.onDidChange((uri) => this._onSarifChange(uri, "changed")),
+        // One deleted report must not wipe the findings of the others: all are read again.
+        watcher.onDidDelete((uri) => this._onSarifChange(uri, "deleted")),
+      );
     }
-    this._hub.publish(allFindings);
-    this._statusBar.update(this._hub.count);
+    void this.reload();
   }
 
-  private async _onSarifChange(uri: vscode.Uri): Promise<void> {
-    this._statusBar.update(0, true);
-    this._outputChannel.appendLine(`[DQO] Reloading ${uri.fsPath}`);
-    const pattern = this._currentPattern();
-    await this._loadAll(pattern);
+  /** Stops watching and removes everything shown. */
+  stop(): void {
+    this._generation++;
+    this._disposeWatchers();
+    this._hub.clear();
+    this._statusBar.hide();
   }
 
-  private async _onSarifDelete(uri: vscode.Uri): Promise<void> {
-    // A single deleted file must not wipe diagnostics from the other watched
-    // SARIF reports: re-scan the remaining files and republish from them.
-    this._outputChannel.appendLine(`[DQO] SARIF file deleted (${uri.fsPath}) — rescanning`);
-    this._statusBar.update(0, true);
-    await this._loadAll(this._currentPattern());
-    this._statusBar.update(this._hub.count);
+  clear(): void {
+    this._generation++;
+    this._hub.clear();
+    this._statusBar.show({ kind: "cleared" });
+  }
+
+  async reload(): Promise<void> {
+    const generation = ++this._generation;
+    this._statusBar.show({ kind: "loading" });
+    const files = await vscode.workspace.findFiles(this._currentPattern());
+    const findings: ParsedFinding[] = [];
+    const unreadable: string[] = [];
+    const dates: number[] = [];
+    for (const uri of files) {
+      try {
+        findings.push(...(await this._parseSarifFile(uri)));
+        dates.push((await vscode.workspace.fs.stat(uri)).mtime);
+      } catch (err) {
+        unreadable.push(vscode.workspace.asRelativePath(uri));
+        this._outputChannel.appendLine(`[DQO] Could not read ${uri.fsPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (generation !== this._generation) {
+      return;
+    }
+    this._hub.publish(findings);
+    this._statusBar.show({
+      kind: "loaded",
+      findings: this._hub.count,
+      reports: dates.length,
+      unreadable,
+      ...(dates.length > 0 && { oldest: new Date(Math.min(...dates)).toLocaleString(vscode.env.language) }),
+    });
+  }
+
+  private async _onSarifChange(uri: vscode.Uri, what: string): Promise<void> {
+    this._outputChannel.appendLine(`[DQO] Report ${what} (${uri.fsPath}), reading again`);
+    await this.reload();
   }
 
   private async _parseSarifFile(uri: vscode.Uri): Promise<ParsedFinding[]> {
-    try {
-      const bytes = await vscode.workspace.fs.readFile(uri);
-      const json = Buffer.from(bytes).toString("utf-8");
-      const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      return parseSarif(json, uri.fsPath, root);
-    } catch (err) {
-      this._outputChannel.appendLine(`[DQO] Error reading ${uri.fsPath}: ${String(err)}`);
-      return [];
-    }
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    const root = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+    return parseSarif(Buffer.from(bytes).toString("utf-8"), uri.fsPath, root);
   }
 
   private _currentPattern(): string {
@@ -345,38 +422,32 @@ class SarifWatcher implements vscode.Disposable {
       .get<string>("sarifPattern", "**/*.sarif");
   }
 
-  async reload(): Promise<void> {
-    this._statusBar.update(0, true);
-    await this._loadAll(this._currentPattern());
-    this._statusBar.update(this._hub.count);
+  private _disposeWatchers(): void {
+    this._watchers.forEach((d) => d.dispose());
+    this._watchers = [];
   }
 
   dispose(): void {
-    this._watcher?.dispose();
-    this._disposables.forEach((d) => d.dispose());
+    this._generation++;
+    this._disposeWatchers();
   }
 }
 
 // ── Extension entry points ────────────────────────────────────────────────────
 
-export function activate(context: vscode.ExtensionContext): void {
-  const enabled = vscode.workspace
-    .getConfiguration("djangoQueryOptimizer")
-    .get<boolean>("enabled", true);
-  if (!enabled) {
-    return;
-  }
+function isEnabled(): boolean {
+  return vscode.workspace.getConfiguration("djangoQueryOptimizer").get<boolean>("enabled", true);
+}
 
+export function activate(context: vscode.ExtensionContext): void {
   const outputChannel = vscode.window.createOutputChannel("Django Query Optimizer");
   const hub = new DiagnosticsHub();
   const statusBar = new QueryOptimizerStatusBar();
   const watcher = new SarifWatcher(hub, statusBar, outputChannel);
 
-  const pattern = vscode.workspace
-    .getConfiguration("djangoQueryOptimizer")
-    .get<string>("sarifPattern", "**/*.sarif");
+  const apply = (): void => (isEnabled() ? watcher.start() : watcher.stop());
 
-  watcher.start(pattern);
+  apply();
 
   context.subscriptions.push(
     outputChannel,
@@ -388,18 +459,15 @@ export function activate(context: vscode.ExtensionContext): void {
       outputChannel.appendLine(`[DQO] Manual reload — ${hub.count} finding(s)`);
     }),
     vscode.commands.registerCommand("djangoQueryOptimizer.clear", () => {
-      hub.clear();
-      statusBar.update(0);
+      watcher.clear();
       outputChannel.appendLine("[DQO] Diagnostics cleared");
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("djangoQueryOptimizer")) {
-        const newPattern = vscode.workspace
-          .getConfiguration("djangoQueryOptimizer")
-          .get<string>("sarifPattern", "**/*.sarif");
-        watcher.start(newPattern);
+        apply();
       }
     }),
+    vscode.workspace.onDidChangeWorkspaceFolders(apply),
   );
 }
 
